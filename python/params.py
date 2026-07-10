@@ -82,12 +82,12 @@ class ModelFeatures:
     so the equations themselves are unchanged — a disabled term simply has no
     magnitude. All flags default to True (full model).
     """
-    headwind: bool = False   # wind projection onto road axis (v_w term in aero drag)
+    headwind: bool = True   # wind projection onto road axis (v_w term in aero drag)
     grade:    bool = True   # road grade force (m·g·sin θ)
     rolling:  bool = True   # rolling resistance (C_rr·m·g)
     kinetic:  bool = True   # kinetic energy transitions between segments (½mv² term)
     solar:    bool = True   # solar power income (GHI·Ai·η_s)
-    regen:    bool = False   # energy recovery on descents (η_regen path)
+    regen:    bool = True   # energy recovery on descents (η_regen path)
     drag:     bool = True   # aerodynamic drag (½ρ·CdA·(v−v_w)²)
 
 

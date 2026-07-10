@@ -18,6 +18,7 @@ from python.params import VehicleParams, RaceParams, ModelFeatures
 from python.route import load_gpx, smooth_grade, total_distance_km
 from python.weather import fetch_solcast, synthetic_weather
 from python.optimize import run_optimizer
+from python.constant_speed import solve_constant_speed_plan
 from python.schedule import (
     compute_arrival_times, find_day_boundaries, overnight_charge_Wh,
 )
@@ -72,42 +73,83 @@ def main() -> None:
     charge_per_night = overnight_charge_Wh(vehicle)
     print(f"  Overnight solar charge: {charge_per_night:.0f} Wh per stop")
 
-    v_iter          = np.full(len(segments), vehicle.v_seed_estimate)
-    prev_boundaries = None
-    result          = None
-    x0              = None   # warm-start from previous solve
+    def _converge_from_seed(v_seed: np.ndarray, label: str):
+        """
+        Run the boundary/optimizer fixed-point loop starting from v_seed.
 
-    for iteration in range(1, 6):
-        arrivals       = compute_arrival_times(segments, race_start, v_iter)
-        day_boundaries = find_day_boundaries(arrivals)
-        n_days         = len(day_boundaries) + 1
+        Day boundaries are a discontinuous function of the speed profile
+        (whichever segment crosses the daily cutoff time), so this fixed
+        point isn't unique — different starting profiles can converge to
+        different, non-comparable day partitions. Caller tries multiple
+        seeds and keeps whichever fixed point gives the lower total time.
+        """
+        v_iter          = v_seed
+        prev_boundaries = None
+        result          = None
+        x0              = None   # warm-start from previous solve
+        day_boundaries  = None
+        race            = None
+        weather         = None
 
-        if day_boundaries == prev_boundaries:
-            print(f"  Boundaries converged after {iteration - 1} iteration(s).")
-            break
-        if prev_boundaries is None:
-            print(f"  {n_days} race days, initial boundaries at segments: {day_boundaries}")
-        else:
-            print(f"  Iteration {iteration}: boundaries updated → {day_boundaries}")
-        prev_boundaries = day_boundaries
+        for iteration in range(1, 6):
+            arrivals       = compute_arrival_times(segments, race_start, v_iter)
+            day_boundaries = find_day_boundaries(arrivals)
+            n_days         = len(day_boundaries) + 1
 
-        weather = _weather_fn(arrivals)
-        race = RaceParams(
-            Eb_start=vehicle.Eb_max,   # start full — derived from vehicle capacity, not a race constant
-            overnight_segment_indices=day_boundaries,
-            overnight_charge_Wh=[charge_per_night] * len(day_boundaries),
-        )
+            if day_boundaries == prev_boundaries:
+                print(f"  [{label}] Boundaries converged after {iteration - 1} iteration(s).")
+                break
+            if prev_boundaries is None:
+                print(f"  [{label}] {n_days} race days, initial boundaries at segments: {day_boundaries}")
+            else:
+                print(f"  [{label}] Iteration {iteration}: boundaries updated → {day_boundaries}")
+            prev_boundaries = day_boundaries
 
-        print(f"Running IPOPT optimizer ({len(segments)} segments, {n_days} days)...")
-        result = run_optimizer(
-            segments, weather, vehicle, race,
-            features=features,
-            max_iter=args.max_iter,
-            verbose=args.verbose,
-            x0=x0,
-        )
-        v_iter = result.v_opt
-        x0     = result.x0   # warm-start next iteration: [v_opt, Eb_opt]
+            weather = _weather_fn(arrivals)
+            race = RaceParams(
+                Eb_start=vehicle.Eb_max,   # start full — derived from vehicle capacity, not a race constant
+                overnight_segment_indices=day_boundaries,
+                overnight_charge_Wh=[charge_per_night] * len(day_boundaries),
+            )
+
+            print(f"  [{label}] Running IPOPT optimizer ({len(segments)} segments, {n_days} days)...")
+            result = run_optimizer(
+                segments, weather, vehicle, race,
+                features=features,
+                max_iter=args.max_iter,
+                verbose=args.verbose,
+                x0=x0,
+            )
+            v_iter = result.v_opt
+            x0     = result.x0   # warm-start next iteration: [v_opt, Eb_opt]
+
+        return result, day_boundaries, race
+
+    # Day-boundary fixed points depend on the starting speed profile — try a
+    # flat seed and the constant-speed-per-day solution's profile, and keep
+    # whichever self-consistent fixed point yields the lower total time.
+    print("\nConverging boundaries from a flat-speed seed...")
+    result_flat, db_flat, race_flat = _converge_from_seed(
+        np.full(len(segments), vehicle.v_seed_estimate), "flat-seed",
+    )
+
+    print("\nConverging boundaries from the constant-speed-per-day seed...")
+    v_cs_seed, *_ = solve_constant_speed_plan(segments, race_start, vehicle, features)
+    result_cs, db_cs, race_cs = _converge_from_seed(v_cs_seed, "const-speed-seed")
+
+    candidates = [
+        ("flat-seed",        result_flat, db_flat, race_flat),
+        ("const-speed-seed", result_cs,   db_cs,   race_cs),
+    ]
+    feasible_candidates = [c for c in candidates if c[1].sim.feasible]
+    pool = feasible_candidates if feasible_candidates else candidates
+    label, result, day_boundaries, race = min(pool, key=lambda c: c[1].sim.total_time_s)
+    n_days = len(day_boundaries) + 1
+
+    print(
+        f"\n  Boundary fixed points: flat-seed={result_flat.sim.total_time_s / 3600:.2f} h, "
+        f"const-speed-seed={result_cs.sim.total_time_s / 3600:.2f} h  →  using '{label}'"
+    )
 
     sim      = result.sim
     seed_sim = result.seed_sim
